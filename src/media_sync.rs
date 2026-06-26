@@ -77,7 +77,7 @@ impl MediaSync {
                         title: &track.title,
                         artist: &track.artist,
                         album: &track.album,
-                        duration: Some(Duration::from_secs(track.total_duration.seconds)),
+                        duration: Some(Duration::from_secs(track.total_duration.as_secs() as u64)),
                         cover_url,
                     };
                     if let Err(e) = mc.set_metadata(&metadata_with_cover) {

@@ -2,11 +2,9 @@ use anyhow::Result;
 use log::error;
 use audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
-use symphonia::core::{
-    audio::{AudioBuffer, AudioBufferRef, Signal},
-    conv::{FromSample, IntoSample},
-    sample::Sample,
-};
+use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
+use symphonia::core::audio::conv::{FromSample, IntoSample};
+use symphonia::core::audio::sample::Sample;
 
 use crate::audio::BitsPerSample;
 
@@ -56,11 +54,11 @@ where
         })
     }
 
-    pub fn resample(&mut self, input: &AudioBufferRef<'_>) -> Result<&[O]> {
+    pub fn resample(&mut self, input: &GenericAudioBufferRef<'_>) -> Result<&[O]> {
         let actual_frames = input.frames();
 
         match input {
-            AudioBufferRef::S32(buffer) => {
+            GenericAudioBufferRef::S32(buffer) => {
                 copy_samples_vec(buffer, &mut self.input);
 
                 // For short packets (e.g. last packet of a track), pad input
@@ -134,7 +132,8 @@ where
         .iter_mut()
         .enumerate()
         .for_each(|(channel, samples)| {
-            let source = input.chan(channel);
-            samples.extend(source.iter().map(|&s| s.into_sample()));
+            if let Some(source) = input.plane(channel) {
+                samples.extend(source.iter().map(|&s| s.into_sample()));
+            }
         });
 }

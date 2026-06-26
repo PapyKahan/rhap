@@ -82,7 +82,7 @@ impl PlaybackController {
             // Note: elapsed_time tracks decoded position, which is ahead of
             // audible position by the ring buffer + device buffer duration.
             // Using 5s threshold to account for this buffering lag.
-            if elapsed_time.seconds > 5 {
+            if elapsed_time.as_secs() > 5 {
                 return self.play(playlist);
             }
         }
