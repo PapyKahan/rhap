@@ -149,8 +149,8 @@ impl CurrentlyPlayingWidget {
             let info = Paragraph::new(lines).alignment(Alignment::Center);
             frame.render_widget(info, info_area);
 
-            let progress = if track_info.total_duration.seconds > 0 {
-                (elapsed_time.seconds as f64 / track_info.total_duration.seconds as f64) * 100.0
+            let progress = if track_info.total_duration.as_secs() > 0 {
+                (elapsed_time.as_secs() as f64 / track_info.total_duration.as_secs() as f64) * 100.0
             } else {
                 0.0
             };

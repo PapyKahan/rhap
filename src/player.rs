@@ -5,11 +5,11 @@ use ringbuf::traits::Producer;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use symphonia::core::audio::{AudioBufferRef, RawSampleBuffer, SignalSpec};
+use symphonia::core::audio::sample::i24;
+use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{SeekMode, SeekTo};
-use symphonia::core::sample::i24;
-use symphonia::core::units::{Time, TimeBase};
+use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use crate::audio::{
     BitsPerSample, BufferConfig, Capabilities, Device, DeviceTrait, Host, HostTrait, StreamParams,
@@ -103,9 +103,9 @@ pub struct CurrentTrackInfo {
 }
 
 pub fn format_time(time: Time) -> String {
-    let hours = time.seconds / (60 * 60);
-    let mins = (time.seconds % (60 * 60)) / 60;
-    let secs = time.seconds % 60;
+    let hours = time.as_secs() / (60 * 60);
+    let mins = (time.as_secs() % (60 * 60)) / 60;
+    let secs = time.as_secs() % 60;
     match hours {
         0 => match mins {
             0 => format!("00:{:0>2}", secs),
@@ -122,42 +122,36 @@ impl CurrentTrackInfo {
 
     pub fn get_elapsed_time(&self) -> Time {
         let elapsed = self.elapsed_time.load(Ordering::Relaxed);
-        self.time_base.calc_time(elapsed)
+        self.time_base.calc_time_saturating(Timestamp::new(elapsed as i64))
     }
 }
 
-macro_rules! dispatch_buffer {
-    ($self:expr, $buf:ident => $body:expr) => {
-        match $self {
-            StreamBuffer::I16($buf) => $body,
-            StreamBuffer::I24($buf) => $body,
-            StreamBuffer::F32($buf) => $body,
-        }
-    };
-}
-
-pub enum StreamBuffer {
-    I16(RawSampleBuffer<i16>),
-    I24(RawSampleBuffer<i24>),
-    F32(RawSampleBuffer<f32>),
+/// Interleaves the decoded audio into a reusable byte buffer, converting to the
+/// target sample format inferred from the output bit depth.
+pub struct StreamBuffer {
+    bits_per_sample: BitsPerSample,
+    bytes: Vec<u8>,
 }
 
 impl StreamBuffer {
-    pub fn new(bits_per_sample: BitsPerSample, duration: usize, spec: SignalSpec) -> Self {
-        match bits_per_sample.0 {
-            16 => StreamBuffer::I16(RawSampleBuffer::<i16>::new(duration as u64, spec)),
-            24 => StreamBuffer::I24(RawSampleBuffer::<i24>::new(duration as u64, spec)),
-            32 => StreamBuffer::F32(RawSampleBuffer::<f32>::new(duration as u64, spec)),
+    pub fn new(bits_per_sample: BitsPerSample) -> Self {
+        StreamBuffer {
+            bits_per_sample,
+            bytes: Vec::new(),
+        }
+    }
+
+    pub fn copy_interleaved_ref(&mut self, decoded: &GenericAudioBufferRef<'_>) {
+        match self.bits_per_sample.0 {
+            16 => decoded.copy_bytes_to_vec_interleaved_as::<i16>(&mut self.bytes),
+            24 => decoded.copy_bytes_to_vec_interleaved_as::<i24>(&mut self.bytes),
+            32 => decoded.copy_bytes_to_vec_interleaved_as::<f32>(&mut self.bytes),
             other => panic!("Unsupported bits per sample for stream buffer: {}", other),
         }
     }
 
-    pub fn copy_interleaved_ref(&mut self, decoded: AudioBufferRef<'_>) {
-        dispatch_buffer!(self, buf => buf.copy_interleaved_ref(decoded));
-    }
-
     pub fn as_bytes(&self) -> &[u8] {
-        dispatch_buffer!(self, buf => buf.as_bytes())
+        &self.bytes
     }
 }
 
@@ -208,7 +202,7 @@ impl Resampler {
 
     pub fn resample_to_bytes(
         &mut self,
-        streambuffer: &AudioBufferRef<'_>,
+        streambuffer: &GenericAudioBufferRef<'_>,
     ) -> Result<&[u8]> {
         dispatch_resampler!(self, resampler, byte_buf => {
             let output = resampler.resample(streambuffer)?;
@@ -333,7 +327,7 @@ impl Player {
             None => song.open_for_playback()?,
         };
         let time_base = playback.format.tracks().first()
-            .and_then(|t| t.codec_params.time_base)
+            .and_then(|t| t.time_base)
             .unwrap_or_default();
 
         let output_info = {
@@ -360,7 +354,7 @@ impl Player {
                 .spawn(move || -> DecoderResult {
                     let format = &mut playback.format;
                     let seek_time = if start_from_ts > 0 {
-                        time_base.calc_time(start_from_ts)
+                        time_base.calc_time_saturating(Timestamp::new(start_from_ts as i64))
                     } else {
                         Time::default()
                     };
@@ -387,7 +381,8 @@ impl Player {
                                 break;
                             }
                             let packet = match format.next_packet() {
-                                Ok(packet) => packet,
+                                Ok(Some(packet)) => packet,
+                                Ok(None) => break,
                                 Err(Error::ResetRequired) => {
                                     decoder.reset();
                                     continue;
@@ -399,11 +394,10 @@ impl Player {
                                 Err(err) => return Err(anyhow::anyhow!("Error reading packet: {:?}", err)),
                             };
                             let decoded = decoder.decode(&packet)?;
-                            elapsed_time_clone.fetch_add(packet.dur, Ordering::Relaxed);
-                            let spec = decoded.spec();
+                            elapsed_time_clone.fetch_add(packet.dur.get(), Ordering::Relaxed);
                             let frames = decoded.capacity();
                             let sample_buffer = buffer.get_or_insert_with(|| {
-                                StreamBuffer::new(adjusted_params.bits_per_sample, frames, *spec)
+                                StreamBuffer::new(adjusted_params.bits_per_sample)
                             });
 
                             if src_params.samplerate != adjusted_params.samplerate {
@@ -421,7 +415,7 @@ impl Player {
                                 let bytes = resampled.resample_to_bytes(&decoded)?;
                                 write_all_blocking(&mut producer, bytes, &state_for_write, &signal);
                             } else {
-                                sample_buffer.copy_interleaved_ref(decoded);
+                                sample_buffer.copy_interleaved_ref(&decoded);
                                 let bytes = sample_buffer.as_bytes();
                                 write_all_blocking(&mut producer, bytes, &state_for_write, &signal);
                             }

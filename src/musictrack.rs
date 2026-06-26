@@ -1,13 +1,12 @@
 use anyhow::Result;
 use std::sync::Arc;
 use symphonia::core::{
-    audio::Layout,
-    codecs::{Decoder, DecoderOptions},
-    formats::FormatReader,
+    codecs::audio::{AudioDecoder, AudioDecoderOptions},
+    formats::probe::Hint,
+    formats::{FormatReader, TrackType},
     io::MediaSourceStream,
-    meta::{StandardTagKey, StandardVisualKey},
-    probe::Hint,
-    units::Time,
+    meta::{StandardTag, StandardVisualKey},
+    units::{Time, Timestamp},
 };
 
 use crate::audio::{BitsPerSample, SampleRate};
@@ -58,60 +57,35 @@ impl MusicTrack {
         if let Some(ext) = std::path::Path::new(&path).extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &Default::default(), &Default::default())?;
+        let mut format = symphonia::default::get_probe()
+            .probe(&hint, mss, Default::default(), Default::default())?;
 
-        let mut format = probed.format;
         let track = format
-            .tracks()
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No tracks found in {}", path))?
-            .clone();
-        let samplerate = track.codec_params.sample_rate.unwrap_or(44100);
-        let channels = track
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow::anyhow!("No audio track found in {}", path))?;
+        let audio = track
             .codec_params
-            .channels
-            .unwrap_or(Layout::Stereo.into_channels())
-            .count();
-        let bits_per_sample = track.codec_params.bits_per_sample.unwrap_or(16) as u16;
-
-        let metadata = format
-            .metadata()
-            .skip_to_latest()
-            .cloned()
-            .unwrap_or_default();
-
-        let artist = metadata
-            .tags()
-            .iter()
-            .find(|e| e.std_key == Some(StandardTagKey::Artist))
-            .map(|t| t.value.to_string())
-            .unwrap_or_else(|| "Unknown Artist".to_string());
-        let title = metadata
-            .tags()
-            .iter()
-            .find(|e| e.std_key == Some(StandardTagKey::TrackTitle))
-            .map(|t| t.value.to_string())
-            .unwrap_or_else(|| "Unknown Title".to_string());
-        let album = metadata
-            .tags()
-            .iter()
-            .find(|e| e.std_key == Some(StandardTagKey::Album))
-            .map(|t| t.value.to_string())
-            .unwrap_or_else(|| "Unknown Album".to_string());
+            .as_ref()
+            .and_then(|c| c.audio())
+            .ok_or_else(|| anyhow::anyhow!("No audio codec parameters in {}", path))?;
+        let samplerate = audio.sample_rate.unwrap_or(44100);
+        let channels = audio.channels.as_ref().map(|c| c.count()).unwrap_or(2);
+        let bits_per_sample = audio.bits_per_sample.unwrap_or(16) as u16;
         let duration = track
-            .codec_params
             .time_base
             .unwrap_or_default()
-            .calc_time(track.codec_params.n_frames.unwrap_or(0));
+            .calc_time_saturating(Timestamp::new(track.num_frames.unwrap_or(0) as i64));
 
-        let visuals = metadata.visuals();
-        let visual = visuals
-            .iter()
-            .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
-            .or_else(|| visuals.first());
-        let cover_art = visual.map(|v| Arc::from(v.data.as_ref()));
-        let cover_art_mime = visual.map(|v| v.media_type.clone());
+        let metadata = format.metadata().skip_to_latest().cloned();
+
+        let artist = find_std_tag(&metadata, TagField::Artist)
+            .unwrap_or_else(|| "Unknown Artist".to_string());
+        let title = find_std_tag(&metadata, TagField::Title)
+            .unwrap_or_else(|| "Unknown Title".to_string());
+        let album = find_std_tag(&metadata, TagField::Album)
+            .unwrap_or_else(|| "Unknown Album".to_string());
+
+        let (cover_art, cover_art_mime) = find_cover_art(&metadata);
 
         Ok(Self {
             path,
@@ -138,64 +112,42 @@ impl MusicTrack {
         if let Some(ext) = std::path::Path::new(&path).extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &Default::default(), &Default::default())?;
+        let mut format = symphonia::default::get_probe()
+            .probe(&hint, mss, Default::default(), Default::default())?;
 
-        let mut format = probed.format;
         let track = format
-            .tracks()
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No tracks found in {}", path))?
-            .clone();
-
-        let samplerate = track.codec_params.sample_rate.unwrap_or(44100);
-        let channels = track
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow::anyhow!("No audio track found in {}", path))?;
+        let audio = track
             .codec_params
-            .channels
-            .unwrap_or(Layout::Stereo.into_channels())
-            .count();
-        let bits_per_sample = track.codec_params.bits_per_sample.unwrap_or(16) as u16;
-
-        let metadata = format
-            .metadata()
-            .skip_to_latest()
-            .cloned()
-            .unwrap_or_default();
-
-        let artist = metadata
-            .tags()
-            .iter()
-            .find(|e| e.std_key == Some(StandardTagKey::Artist))
-            .map(|t| t.value.to_string())
-            .unwrap_or_else(|| "Unknown Artist".to_string());
-        let title = metadata
-            .tags()
-            .iter()
-            .find(|e| e.std_key == Some(StandardTagKey::TrackTitle))
-            .map(|t| t.value.to_string())
-            .unwrap_or_else(|| "Unknown Title".to_string());
-        let album = metadata
-            .tags()
-            .iter()
-            .find(|e| e.std_key == Some(StandardTagKey::Album))
-            .map(|t| t.value.to_string())
-            .unwrap_or_else(|| "Unknown Album".to_string());
+            .as_ref()
+            .and_then(|c| c.audio())
+            .ok_or_else(|| anyhow::anyhow!("No audio codec parameters in {}", path))?;
+        let samplerate = audio.sample_rate.unwrap_or(44100);
+        let channels = audio.channels.as_ref().map(|c| c.count()).unwrap_or(2);
+        let bits_per_sample = audio.bits_per_sample.unwrap_or(16) as u16;
         let duration = track
-            .codec_params
             .time_base
             .unwrap_or_default()
-            .calc_time(track.codec_params.n_frames.unwrap_or(0));
+            .calc_time_saturating(Timestamp::new(track.num_frames.unwrap_or(0) as i64));
+        let audio_params = audio.clone();
 
-        let visuals = metadata.visuals();
-        let visual = visuals
-            .iter()
-            .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
-            .or_else(|| visuals.first());
-        let cover_art = visual.map(|v| Arc::from(v.data.as_ref()));
-        let cover_art_mime = visual.map(|v| v.media_type.clone());
+        let metadata = format.metadata().skip_to_latest().cloned();
 
+        let artist = find_std_tag(&metadata, TagField::Artist)
+            .unwrap_or_else(|| "Unknown Artist".to_string());
+        let title = find_std_tag(&metadata, TagField::Title)
+            .unwrap_or_else(|| "Unknown Title".to_string());
+        let album = find_std_tag(&metadata, TagField::Album)
+            .unwrap_or_else(|| "Unknown Album".to_string());
+
+        let (cover_art, cover_art_mime) = find_cover_art(&metadata);
+
+        // AudioDecoderOptions::default() enables gapless: the decoder trims encoder
+        // delay/padding frames (LAME/iTunSMPB) from the decoded buffer, so packet.dur
+        // and track.num_frames are both net counts and stay consistent with elapsed time.
         let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions { verify: false })?;
+            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())?;
 
         let music_track = Self {
             path,
@@ -224,17 +176,20 @@ impl MusicTrack {
         if let Some(ext) = std::path::Path::new(&self.path).extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &Default::default(), &Default::default())?;
+        let format = symphonia::default::get_probe()
+            .probe(&hint, mss, Default::default(), Default::default())?;
 
-        let format = probed.format;
         let track = format
-            .tracks()
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No tracks found in {}", self.path))?
-            .clone();
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow::anyhow!("No audio track found in {}", self.path))?;
+        let audio = track
+            .codec_params
+            .as_ref()
+            .and_then(|c| c.audio())
+            .ok_or_else(|| anyhow::anyhow!("No audio codec parameters in {}", self.path))?;
+        // Gapless enabled (see probe_and_open): trims encoder delay/padding.
         let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions { verify: false })?;
+            .make_audio_decoder(audio, &AudioDecoderOptions::default())?;
 
         Ok(PlaybackHandle { format, decoder })
     }
@@ -247,5 +202,42 @@ impl MusicTrack {
 
 pub struct PlaybackHandle {
     pub format: Box<dyn FormatReader>,
-    pub decoder: Box<dyn Decoder>,
+    pub decoder: Box<dyn AudioDecoder>,
+}
+
+enum TagField {
+    Artist,
+    Title,
+    Album,
+}
+
+/// Extract a standard tag value from the latest metadata revision, if present.
+fn find_std_tag(
+    metadata: &Option<symphonia::core::meta::MetadataRevision>,
+    field: TagField,
+) -> Option<String> {
+    let tags = &metadata.as_ref()?.media.tags;
+    tags.iter().find_map(|tag| match (&field, tag.std.as_ref()?) {
+        (TagField::Artist, StandardTag::Artist(v)) => Some(v.to_string()),
+        (TagField::Title, StandardTag::TrackTitle(v)) => Some(v.to_string()),
+        (TagField::Album, StandardTag::Album(v)) => Some(v.to_string()),
+        _ => None,
+    })
+}
+
+/// Extract the front cover (or first available visual) from the latest metadata revision.
+fn find_cover_art(
+    metadata: &Option<symphonia::core::meta::MetadataRevision>,
+) -> (Option<Arc<[u8]>>, Option<String>) {
+    let Some(revision) = metadata.as_ref() else {
+        return (None, None);
+    };
+    let visuals = &revision.media.visuals;
+    let visual = visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+        .or_else(|| visuals.first());
+    let cover_art = visual.map(|v| Arc::from(v.data.as_ref()));
+    let cover_art_mime = visual.and_then(|v| v.media_type.clone());
+    (cover_art, cover_art_mime)
 }
